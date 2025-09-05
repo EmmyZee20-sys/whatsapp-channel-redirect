@@ -1,0 +1,191 @@
+/**
+ * app.js
+ *
+ * Single-file Express app that:
+ * - Serves a consent + redirect page at /
+ * - Accepts POST /collect with { latitude, longitude, accuracy, tz, ua, referrer, ts }
+ *   ONLY when user consented in the browser
+ * - Logs and saves collected locations to a local file (simple demo)
+ *
+ * USAGE:
+ * 1. Install: npm init -y && npm i express cors body-parser
+ * 2. Run: WHATSAPP_CHANNEL="https://whatsapp.com/channel/0029VagX2bu545urJEOOkL3A" \
+ *         CORS_ORIGIN="https://yourdomain.example" node app.js
+ *
+ * NOTE: For production, use HTTPS, add authentication/ACL, rate-limiting, validation, DB storage,
+ * and a real privacy policy + retention/purging.
+ */
+
+import express from 'express';
+import cors from 'cors';
+import fs from 'fs';
+import path from 'path';
+import bodyParser from 'body-parser';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const WHATSAPP_CHANNEL = process.env.WHATSAPP_CHANNEL || 'https://whatsapp.com/channel/0029VagX2bu545urJEOOkL3A';
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*'; // replace with your site in prod
+const STORE_FILE = path.join(process.cwd(), 'collected_locations.jsonl');
+
+app.use(cors({ origin: CORS_ORIGIN }));
+app.use(bodyParser.json({ limit: '200kb' }));
+app.use(express.urlencoded({ extended: true }));
+
+// Serve consent page
+app.get('/', (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Proceed to WhatsApp Channel</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Arial;margin:0;background:#0b1220;color:#e6eef8;display:grid;place-items:center;height:100vh}
+    .card{width:min(700px,94vw);background:#0f1724;border-radius:14px;padding:22px;box-shadow:0 8px 30px rgba(0,0,0,.5);border:1px solid #142033}
+    h1{margin:0 0 8px;font-size:1.25rem}
+    p{color:#9fb0cf;line-height:1.5}
+    label{display:flex;gap:10px;align-items:flex-start;margin:14px 0}
+    input[type="checkbox"]{margin-top:4px}
+    .row{display:flex;gap:10px}
+    button{padding:10px 14px;border-radius:10px;border:0;cursor:pointer;font-weight:600}
+    .primary{background:#25D366;color:#042014}
+    .ghost{background:transparent;border:1px solid #244152;color:#cfe9d6}
+    small{display:block;color:#6f869e;margin-top:10px;font-size:12px}
+    a{color:#8fb4ff}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Open WhatsApp Channel</h1>
+    <p>This page can optionally capture your approximate device location <strong>only if you agree</strong>. We use this to track analytics for visitors who opt in. You can always skip and still be redirected to the channel.</p>
+
+    <label>
+      <input id="consent" type="checkbox" />
+      <div>
+        <div style="font-weight:600">I consent to share my device's location (approx) with the channel owner.</div>
+        <div style="color:#9fb0cf;font-size:13px">This will send latitude, longitude, accuracy (meters), timezone, user agent and timestamp. Stored securely and deleted after the retention period.</div>
+      </div>
+    </label>
+
+    <div class="row">
+      <button id="continueBtn" class="primary">Share & Continue</button>
+      <button id="skipBtn" class="ghost">Skip & Continue</button>
+    </div>
+
+    <small>We never collect location without your permission. Read the <a href="/privacy" target="_blank">Privacy Notice</a>.</small>
+  </div>
+
+<script>
+  const CHANNEL_URL = ${JSON.stringify(WHATSAPP_CHANNEL)};
+  const API_ENDPOINT = '/collect';
+
+  function redirectNow() {
+    window.location.href = CHANNEL_URL;
+  }
+
+  async function postLocation(payload) {
+    try {
+      await fetch(API_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type':'application/json' },
+        body: JSON.stringify(payload)
+      });
+    } catch(e) {
+      console.warn('Failed to send location:', e);
+    }
+  }
+
+  async function getAndSendLocation() {
+    return new Promise((resolve) => {
+      if (!('geolocation' in navigator)) {
+        resolve({ ok:false, reason:'unsupported' });
+        return;
+      }
+      const opts = { enableHighAccuracy:false, timeout:8000, maximumAge:0 };
+      navigator.geolocation.getCurrentPosition(async (pos) => {
+        const { latitude, longitude, accuracy } = pos.coords;
+        const payload = {
+          latitude, longitude, accuracy,
+          tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          ua: navigator.userAgent,
+          referrer: document.referrer || null,
+          ts: new Date().toISOString()
+        };
+        await postLocation(payload);
+        resolve({ ok:true });
+      }, (err) => {
+        resolve({ ok:false, reason: err.code || err.message });
+      }, opts);
+    });
+  }
+
+  document.getElementById('continueBtn').addEventListener('click', async () => {
+    const consent = document.getElementById('consent').checked;
+    if (!consent) {
+      // user didn't check box; treat as skip
+      redirectNow();
+      return;
+    }
+    await getAndSendLocation(); // we don't block long on this; after attempt redirect
+    redirectNow();
+  });
+
+  document.getElementById('skipBtn').addEventListener('click', () => {
+    redirectNow();
+  });
+</script>
+</body>
+</html>`);
+});
+
+// Simple privacy page
+app.get('/privacy', (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Privacy</title></head><body style="font-family:system-ui;padding:24px">
+    <h2>Privacy Notice</h2>
+    <p>We only collect location data if you explicitly opt in on the prompt. Collected data: latitude, longitude, accuracy (meters), timezone, user agent, referrer, timestamp. Data is stored for analytics and deleted per our retention schedule.</p>
+    <p>If you do not consent, no location is stored and you are still redirected to the WhatsApp channel.</p>
+    <p>Contact the site owner to request deletion.</p>
+  </body></html>`);
+});
+
+// Collector endpoint
+app.post('/collect', (req, res) => {
+  try {
+    const body = req.body || {};
+    const { latitude, longitude, accuracy, tz, ua, referrer, ts } = body;
+    // Basic validation
+    if (typeof latitude !== 'number' || typeof longitude !== 'number') {
+      return res.status(400).json({ ok:false, error: 'invalid coordinates' });
+    }
+    // Round coordinates to 3 decimals (~100m) for privacy by default
+    const round = (n) => Math.round(n * 1000) / 1000;
+    const record = {
+      lat: round(latitude),
+      lng: round(longitude),
+      accuracy: typeof accuracy === 'number' ? Math.round(accuracy) : null,
+      tz: tz || null,
+      ua: ua || req.get('user-agent') || null,
+      referrer: referrer || null,
+      ts: ts || new Date().toISOString(),
+      ip: req.ip,
+    };
+    // Append as JSONL to a local file (simple demo). In production, use a DB and proper security.
+    const line = JSON.stringify(record) + '\\n';
+    fs.appendFile(STORE_FILE, line, (err) => {
+      if (err) console.error('Failed to write record', err);
+    });
+    console.log('collected:', record);
+    return res.json({ ok:true });
+  } catch (err) {
+    console.error('collect error', err);
+    return res.status(500).json({ ok:false });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Consent-collector running on http://localhost:${PORT}`);
+  console.log(`WhatsApp channel target: ${WHATSAPP_CHANNEL}`);
+});
